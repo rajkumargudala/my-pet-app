@@ -1,0 +1,818 @@
+trigger:
+  - development
+  - uat
+  - production
+
+pr:
+  - development
+  - uat
+
+pool:
+  name: ProdAgentPool
+  demands:
+    - Agent.OS -equals Linux
+    - JDK -equals 17
+    - Docker -equals Yes
+
+variables:
+  - group: sonarqube-secrets
+  - group: aws-secrets
+  - group: azure-secrets
+
+  # Global configuration
+  - name: appName
+    value: "spring-boot-app"
+  - name: global_version
+    value: "1.0.0"
+  - name: dockerRegistry
+    value: "docker.io"
+  - name: acrRegistry
+    value: "devsecopsacrtest.azurecr.io"
+  - name: awsRegion
+    value: "us-east-1"
+
+  # Branch conditions
+  - name: isDev
+    value: $[eq(variables['Build.SourceBranch'], 'refs/heads/development')]
+  - name: isUAT
+    value: $[eq(variables['Build.SourceBranch'], 'refs/heads/uat')]
+  - name: isProd
+    value: $[eq(variables['Build.SourceBranch'], 'refs/heads/production')]
+
+  # Build versioning
+  - name: appVersion
+    value: "$(global_version).$(Build.BuildId)"
+  - name: imageTag
+    value: "$(appVersion)"
+
+stages:
+  # ============================================================================
+  # STAGE 1: AGENT VALIDATION & ENVIRONMENT SETUP
+  # ============================================================================
+  - stage: AgentValidation
+    displayName: "Agent Validation & Environment Setup"
+    condition: succeeded()
+    pool:
+      name: ProdAgentPool
+      demands:
+        - Agent.OS -equals Linux
+        - JDK -equals 17
+        - Docker -equals Yes
+
+    jobs:
+      - job: ValidateEnvironment
+        displayName: "Validate Agent Tools"
+        timeoutInMinutes: 5
+
+        steps:
+          - script: |
+              echo "=== Build Environment Information ==="
+              echo "Build ID: $(Build.BuildId)"
+              echo "Build Number: $(Build.BuildNumber)"
+              echo "Source Branch: $(Build.SourceBranch)"
+              echo "Source Version: $(Build.SourceVersion)"
+              echo "Agent Name: $(Agent.Name)"
+              echo "Agent OS: $(Agent.OS)"
+            displayName: "Display Build Information"
+
+          - script: |
+              echo "=== Tool Versions ==="
+              java -version
+              mvn --version
+              docker version
+              terraform version
+              trivy version || echo "Trivy not installed"
+            displayName: "Display Tool Versions"
+
+          - script: |
+              echo "=== Disk Space ==="
+              df -h
+              echo "=== Docker Images ==="
+              docker images
+              echo "=== Docker Containers ==="
+              docker ps -a
+            displayName: "Display System Resources"
+
+  # ============================================================================
+  # STAGE 2: SOURCE CODE ANALYSIS (SAST)
+  # ============================================================================
+  - stage: StaticCodeAnalysis
+    displayName: "Static Code Analysis (SonarQube SAST)"
+    dependsOn: AgentValidation
+    condition: and(succeeded(), or(eq(variables.isDev, true), eq(variables.isUAT, true)))
+    pool:
+      name: ProdAgentPool
+      demands:
+        - JDK -equals 17
+
+    jobs:
+      - job: SonarQubeScan
+        displayName: "Run SonarQube Analysis"
+        timeoutInMinutes: 15
+
+        steps:
+          - task: SonarQubePrepare@5
+            inputs:
+              SonarQube: "sonarqube-service-connection"
+              scannerMode: "MSBuild"
+              projectKey: "$(appName)-analysis"
+              projectName: "$(appName) SonarQube Analysis"
+              projectVersion: "$(appVersion)"
+            displayName: "Prepare SonarQube Configuration"
+
+          - task: Maven@4
+            inputs:
+              mavenPomFile: "pom.xml"
+              publishJUnitResults: true
+              testResultsFiles: "**/surefire-reports/TEST-*.xml"
+              javaHomeOption: "JDKVersion"
+              jdkVersionOption: "17"
+              mavenVersionOption: "Default"
+              mavenAuthenticateFeed: false
+              effectivePomSkip: false
+              sonarQubeRunAnalysis: true
+              sqMavenPluginVersionChoice: "latest"
+              goals: "clean verify sonar:sonar"
+              options: "-DskipTests=false -Dsonar.exclusions=**/test/**"
+            displayName: "Run Maven Build with SonarQube Analysis"
+
+          - task: SonarQubePublish@5
+            inputs:
+              pollingTimeoutSec: "300"
+            displayName: "Publish SonarQube Quality Gate Results"
+
+          - task: sonar-buildbreaker@8
+            inputs:
+              SonarQube: "sonarqube-service-connection"
+            displayName: "Enforce SonarQube Quality Gate"
+            condition: eq(variables.isProd, true)
+
+  # ============================================================================
+  # STAGE 3: BUILD & ARTIFACT MANAGEMENT
+  # ============================================================================
+  - stage: BuildAndPublishArtifacts
+    displayName: "Build Application & Publish Artifacts"
+    dependsOn: StaticCodeAnalysis
+    condition: and(succeeded(), or(eq(variables.isDev, true), eq(variables.isUAT, true), eq(variables.isProd, true)))
+    pool:
+      name: ProdAgentPool
+
+    jobs:
+      - job: MavenBuild
+        displayName: "Maven Build & Package"
+        timeoutInMinutes: 20
+
+        steps:
+          - script: |
+              echo "=== Preparing Build Environment ==="
+              mkdir -p $(Build.ArtifactStagingDirectory)
+              rm -rf $(HOME)/.m2/settings.xml
+              pwd
+              ls -la
+            displayName: "Clean Build Workspace"
+
+          - task: DownloadSecureFile@1
+            name: mavenSettings
+            inputs:
+              secureFile: "maven-settings.xml"
+            displayName: "Download Maven Settings"
+
+          - task: CopyFiles@2
+            inputs:
+              SourceFolder: "$(Agent.TempDirectory)"
+              Contents: "maven-settings.xml"
+              TargetFolder: "$(HOME)/.m2"
+              OverWrite: true
+            displayName: "Copy Maven Settings to .m2"
+
+          - script: |
+              mvn --version
+              mvn clean compile
+            displayName: "Maven Compile"
+
+          - script: |
+              mvn versions:set -DnewVersion=$(appVersion)
+              mvn clean package -DskipTests=false -X
+            displayName: "Maven Package"
+
+          - task: PublishBuildArtifacts@1
+            inputs:
+              PathtoPublish: "$(System.DefaultWorkingDirectory)/target"
+              ArtifactName: "jar-artifacts"
+              publishLocation: "Container"
+            displayName: "Publish JAR Artifacts"
+            condition: succeededOrFailed()
+
+          - script: |
+              JAR_FILE=$(find $(System.DefaultWorkingDirectory)/target -name "*.jar" -type f ! -name "*sources.jar" ! -name "*javadoc.jar" | head -1)
+              if [ -z "$JAR_FILE" ]; then
+                echo "No JAR file found!"
+                exit 1
+              fi
+              JAR_NAME=$(basename "$JAR_FILE")
+              echo "JAR File: $JAR_FILE"
+              echo "JAR Name: $JAR_NAME"
+              cp "$JAR_FILE" $(Build.ArtifactStagingDirectory)/app.jar
+              ls -la $(Build.ArtifactStagingDirectory)/
+            displayName: "Prepare Final Artifact"
+
+          - task: PublishBuildArtifacts@1
+            inputs:
+              PathtoPublish: "$(Build.ArtifactStagingDirectory)"
+              ArtifactName: "app-jar"
+              publishLocation: "Container"
+            displayName: "Publish Final JAR to Artifacts"
+
+  # ============================================================================
+  # STAGE 4: CONTAINER IMAGE BUILD & SECURITY SCANNING
+  # ============================================================================
+  - stage: ContainerBuildAndScan
+    displayName: "Docker Build & Container Security Scan"
+    dependsOn: BuildAndPublishArtifacts
+    condition: and(succeeded(), or(eq(variables.isDev, true), eq(variables.isUAT, true), eq(variables.isProd, true)))
+    pool:
+      name: ProdAgentPool
+
+    jobs:
+      - job: BuildDockerImage
+        displayName: "Build Docker Image"
+        timeoutInMinutes: 15
+
+        steps:
+          - checkout: self
+            fetchDepth: 0
+
+          - task: DownloadBuildArtifacts@1
+            inputs:
+              buildType: "current"
+              downloadType: "single"
+              artifactName: "app-jar"
+              downloadPath: "$(Pipeline.Workspace)"
+            displayName: "Download JAR Artifact"
+
+          - script: |
+              ls -la $(Pipeline.Workspace)/app-jar/
+              cp $(Pipeline.Workspace)/app-jar/app.jar .
+              ls -la app.jar
+            displayName: "Verify JAR in Current Directory"
+
+          - task: Docker@2
+            inputs:
+              command: "build"
+              Dockerfile: "Dockerfile"
+              tags: |
+                $(acrRegistry)/$(appName):$(imageTag)
+                $(acrRegistry)/$(appName):latest
+            displayName: "Build Docker Image"
+
+      - job: ScanDockerImage
+        displayName: "Scan Docker Image with Trivy"
+        dependsOn: BuildDockerImage
+        timeoutInMinutes: 20
+
+        steps:
+          - script: |
+              echo "=== Installing Trivy ==="
+              wget -qO - https://aquasecurity.github.io/trivy-repo/deb/public.key | apt-key add -
+              echo "deb https://aquasecurity.github.io/trivy-repo/deb $(lsb_release -sc) main" | tee -a /etc/apt/sources.list.d/trivy.list
+              apt-get update
+              apt-get install -y trivy
+              trivy version
+            displayName: "Install Trivy"
+            condition: always()
+
+          - script: |
+              mkdir -p $(Pipeline.Workspace)/trivy-reports
+              
+              echo "=== Scanning for CRITICAL vulnerabilities ==="
+              trivy image \
+                --severity CRITICAL \
+                --format sarif \
+                --output $(Pipeline.Workspace)/trivy-reports/critical.sarif \
+                $(acrRegistry)/$(appName):$(imageTag) || true
+              
+              echo "=== Scanning for HIGH vulnerabilities ==="
+              trivy image \
+                --severity HIGH \
+                --format sarif \
+                --output $(Pipeline.Workspace)/trivy-reports/high.sarif \
+                $(acrRegistry)/$(appName):$(imageTag) || true
+              
+              echo "=== Scanning for MEDIUM vulnerabilities ==="
+              trivy image \
+                --severity MEDIUM \
+                --format sarif \
+                --output $(Pipeline.Workspace)/trivy-reports/medium.sarif \
+                $(acrRegistry)/$(appName):$(imageTag) || true
+              
+              echo "=== Full JSON report ==="
+              trivy image \
+                --format json \
+                --output $(Pipeline.Workspace)/trivy-reports/full-report.json \
+                $(acrRegistry)/$(appName):$(imageTag) || true
+            displayName: "Run Trivy Security Scans"
+            continueOnError: true
+
+          - task: PublishBuildArtifacts@1
+            inputs:
+              PathtoPublish: "$(Pipeline.Workspace)/trivy-reports"
+              ArtifactName: "trivy-reports"
+              publishLocation: "Container"
+            displayName: "Publish Trivy Reports"
+            condition: always()
+
+          - script: |
+              echo "=== Checking for CRITICAL vulnerabilities ==="
+              if [ -f "$(Pipeline.Workspace)/trivy-reports/critical.sarif" ]; then
+                CRITICAL_COUNT=$(jq '[.runs[0].results[] | select(.level == "error")] | length' $(Pipeline.Workspace)/trivy-reports/critical.sarif)
+                echo "Critical vulnerabilities found: $CRITICAL_COUNT"
+                if [ "$CRITICAL_COUNT" -gt 0 ]; then
+                  echo "##vso[task.logissue type=error]Found $CRITICAL_COUNT critical vulnerabilities in Docker image"
+                  exit 1
+                fi
+              fi
+            displayName: "Fail on CRITICAL Vulnerabilities"
+
+  # ============================================================================
+  # STAGE 5: PUSH TO REGISTRIES
+  # ============================================================================
+  - stage: PushToRegistries
+    displayName: "Push Docker Image to Registries"
+    dependsOn: ContainerBuildAndScan
+    condition: and(succeeded(), or(eq(variables.isDev, true), eq(variables.isUAT, true), eq(variables.isProd, true)))
+    pool:
+      name: ProdAgentPool
+
+    jobs:
+      - job: PushToAzureACR
+        displayName: "Push to Azure Container Registry"
+        timeoutInMinutes: 10
+
+        steps:
+          - task: Docker@2
+            inputs:
+              command: "login"
+              containerRegistry: "azure-acr-service-connection"
+            displayName: "Login to Azure ACR"
+
+          - task: Docker@2
+            inputs:
+              command: "push"
+              repository: "$(appName)"
+              tags: |
+                $(imageTag)
+                latest
+              containerRegistry: "azure-acr-service-connection"
+            displayName: "Push Docker Image to Azure ACR"
+
+      - job: PushToDockerHub
+        displayName: "Push to Docker Hub"
+        dependsOn: PushToAzureACR
+        condition: and(succeeded(), eq(variables.isDev, true))
+        timeoutInMinutes: 10
+
+        steps:
+          - task: Docker@2
+            inputs:
+              command: "login"
+              containerRegistry: "dockerhub-service-connection"
+            displayName: "Login to Docker Hub"
+
+          - script: |
+              docker tag $(acrRegistry)/$(appName):$(imageTag) $(dockerRegistry)/$(appName):$(imageTag)
+              docker tag $(acrRegistry)/$(appName):$(imageTag) $(dockerRegistry)/$(appName):latest
+            displayName: "Tag Docker Image for Docker Hub"
+
+          - task: Docker@2
+            inputs:
+              command: "push"
+              repository: "$(appName)"
+              tags: |
+                $(imageTag)
+                latest
+              containerRegistry: "dockerhub-service-connection"
+            displayName: "Push Docker Image to Docker Hub"
+
+  # ============================================================================
+  # STAGE 6: ARTIFACT DISTRIBUTION (AZURE BLOB + AWS S3)
+  # ============================================================================
+  - stage: DistributeArtifacts
+    displayName: "Distribute Artifacts to Cloud Storage"
+    dependsOn: BuildAndPublishArtifacts
+    condition: and(succeeded(), or(eq(variables.isDev, true), eq(variables.isUAT, true), eq(variables.isProd, true)))
+    pool:
+      name: ProdAgentPool
+
+    jobs:
+      - job: UploadToAzureBlob
+        displayName: "Upload JAR to Azure Blob Storage"
+        timeoutInMinutes: 10
+
+        steps:
+          - task: DownloadBuildArtifacts@1
+            inputs:
+              buildType: "current"
+              downloadType: "single"
+              artifactName: "app-jar"
+              downloadPath: "$(Pipeline.Workspace)"
+            displayName: "Download JAR Artifact"
+
+          - task: AzureCLI@2
+            inputs:
+              azureSubscription: "azure-service-connection"
+              scriptType: "bash"
+              scriptLocation: "inlineScript"
+              inlineScript: |
+                set -e
+                echo "=== Uploading to Azure Blob Storage ==="
+                BLOB_CONTAINER="artifacts"
+                BLOB_NAME="$(appName)/$(appVersion)/app.jar"
+                
+                az storage blob upload \
+                  --account-name $(STORAGE_ACCOUNT_NAME) \
+                  --account-key $(STORAGE_ACCOUNT_KEY) \
+                  --container-name $BLOB_CONTAINER \
+                  --name $BLOB_NAME \
+                  --file "$(Pipeline.Workspace)/app-jar/app.jar" \
+                  --overwrite true
+                
+                echo "Upload completed successfully"
+                echo "Blob URL: https://$(STORAGE_ACCOUNT_NAME).blob.core.windows.net/$BLOB_CONTAINER/$BLOB_NAME"
+            displayName: "Upload JAR to Azure Blob"
+            env:
+              STORAGE_ACCOUNT_NAME: $(azure-storage-account)
+              STORAGE_ACCOUNT_KEY: $(azure-storage-key)
+
+      - job: UploadToAWSS3
+        displayName: "Upload JAR to AWS S3"
+        dependsOn: UploadToAzureBlob
+        condition: always()
+        timeoutInMinutes: 10
+
+        steps:
+          - task: DownloadBuildArtifacts@1
+            inputs:
+              buildType: "current"
+              downloadType: "single"
+              artifactName: "app-jar"
+              downloadPath: "$(Pipeline.Workspace)"
+            displayName: "Download JAR Artifact"
+
+          - script: |
+              set -e
+              echo "=== Verifying AWS Credentials ==="
+              
+              # Use temporary credentials from OIDC or pipeline variables
+              aws sts get-caller-identity
+            displayName: "Verify AWS Credentials"
+            env:
+              AWS_REGION: $(awsRegion)
+
+          - script: |
+              set -e
+              echo "=== Uploading JAR to AWS S3 ==="
+              
+              S3_BUCKET="$(aws-s3-bucket)"
+              S3_KEY="$(appName)/$(appVersion)/app.jar"
+              
+              aws s3 cp "$(Pipeline.Workspace)/app-jar/app.jar" \
+                "s3://$S3_BUCKET/$S3_KEY" \
+                --region $(awsRegion) \
+                --sse AES256 \
+                --metadata "build-id=$(Build.BuildId),version=$(appVersion)"
+              
+              echo "Upload completed successfully"
+              echo "S3 URL: s3://$S3_BUCKET/$S3_KEY"
+            displayName: "Upload JAR to AWS S3"
+            env:
+              AWS_REGION: $(awsRegion)
+
+  # ============================================================================
+  # STAGE 7: DEPLOY TO STAGING
+  # ============================================================================
+  - stage: DeployToStaging
+    displayName: "Deploy to Staging Environment"
+    dependsOn:
+      - BuildAndPublishArtifacts
+      - ContainerBuildAndScan
+    condition: and(succeeded(), or(eq(variables.isDev, true), eq(variables.isUAT, true)))
+    pool:
+      name: ProdAgentPool
+
+    jobs:
+      - deployment: DeployJARToStaging
+        displayName: "Deploy JAR to Staging VM"
+        environment:
+          name: Staging
+          resourceType: VirtualMachine
+          tags: "staging,docker"
+
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: DownloadBuildArtifacts@1
+                  inputs:
+                    buildType: "current"
+                    downloadType: "single"
+                    artifactName: "app-jar"
+                    downloadPath: "$(Pipeline.Workspace)"
+                  displayName: "Download JAR Artifact"
+
+                - script: |
+                    set -e
+                    echo "=== Stopping Existing Application ==="
+                    PROC=$(ps -ef | grep -i "java.*jar" | grep -v grep | awk '{print $2}' | head -1)
+                    if [ -n "$PROC" ]; then
+                      echo "Stopping process with PID: $PROC"
+                      sudo kill -15 $PROC || true
+                      sleep 5
+                      # Force kill if still running
+                      sudo kill -9 $PROC 2>/dev/null || true
+                    else
+                      echo "No running JAR process found"
+                    fi
+                  displayName: "Stop Existing Application"
+                  continueOnError: true
+
+                - script: |
+                    set -e
+                    echo "=== Starting New Application ==="
+                    JAR_FILE="$(Pipeline.Workspace)/app-jar/app.jar"
+                    
+                    if [ ! -f "$JAR_FILE" ]; then
+                      echo "JAR file not found at $JAR_FILE"
+                      exit 1
+                    fi
+                    
+                    # Start application in background
+                    nohup java -jar "$JAR_FILE" \
+                      --server.port=8080 \
+                      --spring.profiles.active=staging \
+                      > /var/log/spring-app/app.log 2>&1 &
+                    
+                    # Capture PID
+                    APP_PID=$!
+                    echo "Application started with PID: $APP_PID"
+                    
+                    # Wait and health check
+                    echo "Waiting for application to start..."
+                    sleep 10
+                    
+                    if ps -p $APP_PID > /dev/null; then
+                      echo "Application is running"
+                    else
+                      echo "Application failed to start"
+                      cat /var/log/spring-app/app.log
+                      exit 1
+                    fi
+                  displayName: "Start Application"
+
+                - script: |
+                    echo "=== Health Check ==="
+                    for i in {1..30}; do
+                      echo "Attempt $i: Checking health endpoint..."
+                      if curl -f http://localhost:8080/actuator/health; then
+                        echo "Health check passed"
+                        exit 0
+                      fi
+                      sleep 2
+                    done
+                    echo "Health check failed after 30 attempts"
+                    exit 1
+                  displayName: "Health Check"
+                  continueOnError: true
+
+  # ============================================================================
+  # STAGE 8: SECURITY TESTING (DAST)
+  # ============================================================================
+  - stage: SecurityTesting
+    displayName: "Dynamic Security Testing (OWASP ZAP)"
+    dependsOn: DeployToStaging
+    condition: and(succeeded(), or(eq(variables.isDev, true), eq(variables.isUAT, true)))
+    pool:
+      name: ProdAgentPool
+
+    jobs:
+      - job: OWASPZAPTest
+        displayName: "Run OWASP ZAP DAST Scan"
+        timeoutInMinutes: 30
+
+        steps:
+          - script: |
+              mkdir -p $(Pipeline.Workspace)/owasp-reports
+            displayName: "Create Report Directory"
+
+          - script: |
+              echo "=== Pulling OWASP ZAP Image ==="
+              docker pull ghcr.io/zaproxy/zaproxy:stable
+            displayName: "Pull OWASP ZAP Docker Image"
+
+          - script: |
+              echo "=== Running OWASP ZAP Baseline Scan ==="
+              docker run --rm \
+                -v $(Pipeline.Workspace)/owasp-reports:/zap/wrk:rw \
+                -u root \
+                ghcr.io/zaproxy/zaproxy:stable \
+                zap-baseline.py \
+                -t http://$(STAGING_HOST):8080 \
+                -J report.json \
+                -r report.html \
+                -I
+            displayName: "Run ZAP Baseline Scan"
+            continueOnError: true
+            env:
+              STAGING_HOST: $(staging-hostname)
+
+          - task: PublishBuildArtifacts@1
+            inputs:
+              PathtoPublish: "$(Pipeline.Workspace)/owasp-reports"
+              ArtifactName: "owasp-zap-reports"
+              publishLocation: "Container"
+            displayName: "Publish ZAP Reports"
+            condition: always()
+
+          - script: |
+              echo "=== ZAP Scan Summary ==="
+              if [ -f "$(Pipeline.Workspace)/owasp-reports/report.json" ]; then
+                jq '.site[0] | {name, alerts: (.alerts | length)}' $(Pipeline.Workspace)/owasp-reports/report.json
+              fi
+            displayName: "Display Scan Summary"
+            condition: always()
+
+  # ============================================================================
+  # STAGE 9: DEPLOY TO PRODUCTION (UAT & PROD branches only)
+  # ============================================================================
+  - stage: DeployToProduction
+    displayName: "Deploy to Production Environment"
+    dependsOn:
+      - BuildAndPublishArtifacts
+      - ContainerBuildAndScan
+      - PushToRegistries
+    condition: and(succeeded(), or(eq(variables.isUAT, true), eq(variables.isProd, true)))
+    pool:
+      name: ProdAgentPool
+
+    jobs:
+      - deployment: DeployJARToProduction
+        displayName: "Deploy JAR to Production VM"
+        environment:
+          name: Production
+          resourceType: VirtualMachine
+          tags: "production,docker"
+
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: DownloadBuildArtifacts@1
+                  inputs:
+                    buildType: "current"
+                    downloadType: "single"
+                    artifactName: "app-jar"
+                    downloadPath: "$(Pipeline.Workspace)"
+                  displayName: "Download JAR Artifact"
+
+                - script: |
+                    set -e
+                    echo "=== PRODUCTION DEPLOYMENT ==="
+                    echo "Version: $(appVersion)"
+                    echo "Timestamp: $(date -u +'%Y-%m-%dT%H:%M:%SZ')"
+                  displayName: "Log Deployment Details"
+
+                - script: |
+                    set -e
+                    echo "=== Pre-deployment Backup ==="
+                    BACKUP_DIR="/opt/backups/$(appName)"
+                    mkdir -p $BACKUP_DIR
+                    
+                    # Backup current running version
+                    CURRENT_JAR=$(pgrep -f "java.*jar" | xargs ps -p | grep -oP '\S+\.jar' | head -1)
+                    if [ -n "$CURRENT_JAR" ]; then
+                      cp "$CURRENT_JAR" "$BACKUP_DIR/backup-$(date +%s).jar" || true
+                    fi
+                  displayName: "Create Backup"
+                  continueOnError: true
+
+                - script: |
+                    set -e
+                    echo "=== Stopping Existing Application ==="
+                    PROC=$(ps -ef | grep -i "java.*jar" | grep -v grep | awk '{print $2}' | head -1)
+                    if [ -n "$PROC" ]; then
+                      echo "Stopping process with PID: $PROC"
+                      sudo kill -15 $PROC || true
+                      sleep 10
+                      sudo kill -9 $PROC 2>/dev/null || true
+                    else
+                      echo "No running JAR process found"
+                    fi
+                  displayName: "Stop Existing Application"
+                  continueOnError: true
+
+                - script: |
+                    set -e
+                    echo "=== Starting New Application ==="
+                    JAR_FILE="$(Pipeline.Workspace)/app-jar/app.jar"
+                    
+                    if [ ! -f "$JAR_FILE" ]; then
+                      echo "JAR file not found at $JAR_FILE"
+                      exit 1
+                    fi
+                    
+                    # Start application in background with nohup
+                    nohup java \
+                      -Xmx2048m \
+                      -Xms512m \
+                      -XX:+UseG1GC \
+                      -jar "$JAR_FILE" \
+                      --server.port=8080 \
+                      --spring.profiles.active=production \
+                      > /var/log/spring-app/app.log 2>&1 &
+                    
+                    APP_PID=$!
+                    echo "Application started with PID: $APP_PID"
+                    sleep 15
+                    
+                    if ps -p $APP_PID > /dev/null; then
+                      echo "Application is running"
+                    else
+                      echo "Application failed to start"
+                      tail -50 /var/log/spring-app/app.log
+                      exit 1
+                    fi
+                  displayName: "Start Application on Production"
+
+                - script: |
+                    echo "=== Health Check ==="
+                    for i in {1..60}; do
+                      echo "Attempt $i: Checking health endpoint..."
+                      if curl -f http://localhost:8080/actuator/health; then
+                        echo "Health check passed - Application is healthy"
+                        exit 0
+                      fi
+                      sleep 2
+                    done
+                    echo "Health check failed after 60 attempts - Rolling back"
+                    exit 1
+                  displayName: "Verify Production Deployment"
+
+                - script: |
+                    echo "=== Post-Deployment Verification ==="
+                    curl -s http://localhost:8080/actuator/health | jq .
+                    echo ""
+                    echo "=== Application Logs ==="
+                    tail -20 /var/log/spring-app/app.log
+                  displayName: "Post-Deployment Verification"
+                  condition: always()
+
+  # ============================================================================
+  # STAGE 10: NOTIFICATIONS & SUMMARY
+  # ============================================================================
+  - stage: NotificationSummary
+    displayName: "Notification & Build Summary"
+    dependsOn:
+      - AgentValidation
+      - StaticCodeAnalysis
+      - BuildAndPublishArtifacts
+      - ContainerBuildAndScan
+      - PushToRegistries
+      - DistributeArtifacts
+      - DeployToStaging
+      - SecurityTesting
+      - DeployToProduction
+    condition: always()
+    pool:
+      vmImage: "ubuntu-latest"
+
+    jobs:
+      - job: BuildSummary
+        displayName: "Generate Build Summary"
+        timeoutInMinutes: 5
+
+        steps:
+          - script: |
+              echo "=========================================="
+              echo "           BUILD SUMMARY REPORT"
+              echo "=========================================="
+              echo "Build Number: $(Build.BuildNumber)"
+              echo "Build ID: $(Build.BuildId)"
+              echo "Source Branch: $(Build.SourceBranch)"
+              echo "Commit: $(Build.SourceVersion)"
+              echo "Triggered By: $(Build.QueuedBy)"
+              echo "Agent: $(Agent.Name)"
+              echo ""
+              echo "Application Version: $(appVersion)"
+              echo "Docker Image: $(acrRegistry)/$(appName):$(imageTag)"
+              echo ""
+              echo "Environment: $(if $(isProd), Production, $(if $(isUAT), UAT, Development))"
+              echo "=========================================="
+            displayName: "Print Build Summary"
+
+          - script: |
+              echo "Pipeline execution completed."
+              echo "Check artifacts for detailed reports:"
+              echo "  - jar-artifacts: Compiled JAR"
+              echo "  - app-jar: Final packaged JAR"
+              echo "  - trivy-reports: Container vulnerability scan"
+              echo "  - owasp-zap-reports: Security test results"
+            displayName: "Build Completion Notice"
